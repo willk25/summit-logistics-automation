@@ -19,6 +19,8 @@ Usage:
 import os
 import sys
 import openpyxl
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta
 from pathlib import Path
 import requests
 from msal import PublicClientApplication
@@ -135,11 +137,41 @@ def col_index(ws, name):
     return None
 
 
+def _ensure_col(ws, name):
+    idx = col_index(ws, name)
+    if idx:
+        return idx
+    idx = ws.max_column + 1
+    ws.cell(row=1, column=idx, value=name)
+    return idx
+
+
+def _as_date(value):
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    return value
+
+
+def _next_draft_date(sent_date):
+    """Monday sent → Friday draft (4 days). Any other day → 6 days."""
+    d = sent_date if isinstance(sent_date, datetime) else datetime.combine(sent_date, datetime.min.time())
+    days = 4 if d.weekday() == 0 else 6
+    return (d + timedelta(days=days)).date()
+
+
 def load_leads(wb, touch_number):
     """
-    Return leads that have a draft date for this touch but no sent date.
+    Return leads eligible for drafting at this touch number.
+    - Touch 1: all leads without a sent date for touch 1 (draft date optional).
+    - Touch 2-4: leads where previous touch was sent and the follow-up date is due,
+                 and this touch has no sent date yet.
+    Each lead includes a 'needs_draft_stamp' flag and 'draft_col' so the caller
+    can stamp the draft date after successfully creating the Outlook draft.
     """
-    ws = wb[LEAD_SHEET]
+    ws    = wb[LEAD_SHEET]
+    today = datetime.now().date()
 
     fn_col = col_index(ws, "First Name")
     ln_col = col_index(ws, "Last Name")
@@ -150,12 +182,14 @@ def load_leads(wb, touch_number):
     rp_col = col_index(ws, "Response?")
 
     draft_col_name, sent_col_name = TOUCH_COLUMNS[touch_number]
-    dr_col = col_index(ws, draft_col_name)
     sn_col = col_index(ws, sent_col_name)
 
-    if not dr_col:
-        print(f"⚠ Column '{draft_col_name}' not found — run touch_scheduler.py --action draft first")
-        return []
+    if touch_number > 1:
+        prev_draft_col_name, prev_sent_col_name = TOUCH_COLUMNS[touch_number - 1]
+        prev_sn_col = col_index(ws, prev_sent_col_name)
+        if not prev_sn_col:
+            print(f"⚠ No sent dates found for Touch {touch_number - 1} — nothing to draft yet")
+            return []
 
     leads = []
     for row in range(2, ws.max_row + 1):
@@ -168,10 +202,23 @@ def load_leads(wb, touch_number):
             if resp and str(resp).strip().upper() == "Y":
                 continue
 
-        has_draft = ws.cell(row=row, column=dr_col).value
-        has_sent  = ws.cell(row=row, column=sn_col).value if sn_col else False
-        if not has_draft or has_sent:
+        # Skip if already sent for this touch
+        has_sent = ws.cell(row=row, column=sn_col).value if sn_col else False
+        if has_sent:
             continue
+
+        # For touch 2-4: require previous touch sent and follow-up date due
+        if touch_number > 1:
+            prev_sent_val = ws.cell(row=row, column=prev_sn_col).value
+            if not prev_sent_val:
+                continue
+            if today < _next_draft_date(_as_date(prev_sent_val)):
+                continue
+
+        # Check if draft date already stamped
+        dr_col_idx    = col_index(ws, draft_col_name)
+        has_draft     = ws.cell(row=row, column=dr_col_idx).value if dr_col_idx else None
+        needs_stamp   = not has_draft
 
         tc_val   = ws.cell(row=row, column=tc_col).value if tc_col else None
         category = str(tc_val).strip() if tc_val else "General"
@@ -184,6 +231,8 @@ def load_leads(wb, touch_number):
             "industry":          ws.cell(row=row, column=in_col).value if in_col else "",
             "template_category": category,
             "row":               row,
+            "draft_col_name":    draft_col_name,
+            "needs_draft_stamp": needs_stamp,
         })
 
     return leads
@@ -284,11 +333,11 @@ def main():
     print(f"  Found {len(templates)} template categories: {', '.join(templates.keys())}")
 
     wb    = openpyxl.load_workbook(args.file)
+    ws    = wb[LEAD_SHEET]
     leads = load_leads(wb, args.touch)
 
     if not leads:
         print(f"\nNo leads ready for Touch {args.touch}.")
-        print("Run: python3 touch_scheduler.py --file ... --action draft --touch ...")
         sys.exit(0)
 
     if args.limit:
@@ -299,29 +348,43 @@ def main():
     if args.dry_run:
         for lead in leads:
             subj, body = build_email(lead, args.touch, templates)
-            print(f"  To:      {lead['email']}")
+            stamp_note = " [draft date will be stamped]" if lead["needs_draft_stamp"] else ""
+            print(f"  To:      {lead['email']}{stamp_note}")
             print(f"  Subject: {subj}")
             print(f"  Body:    {str(body)[:150].strip()}...\n")
         return
 
     token   = authenticate()
+    today   = datetime.now().date()
     created = 0
     failed  = 0
 
-    for lead in leads:
+    def _create(lead):
         subj, body = build_email(lead, args.touch, templates)
         if not subj:
-            failed += 1
-            continue
+            return lead, False
         draft_id = create_draft(token, lead["email"], subj, body)
-        if draft_id:
-            name = f"{lead['first_name']} {lead['last_name']}".strip()
-            print(f"  ✓ {name} <{lead['email']}> — {lead['template_category']}")
-            created += 1
-        else:
-            failed += 1
+        return lead, bool(draft_id)
 
-    print(f"\n✓ {created} drafts created in Outlook")
+    with ThreadPoolExecutor(max_workers=10) as executor:
+        futures = {executor.submit(_create, lead): lead for lead in leads}
+        for future in as_completed(futures):
+            lead, ok = future.result()
+            if ok:
+                name = f"{lead['first_name']} {lead['last_name']}".strip()
+                print(f"  ✓ {name} <{lead['email']}> — {lead['template_category']}")
+                created += 1
+                if lead["needs_draft_stamp"]:
+                    dc = _ensure_col(ws, lead["draft_col_name"])
+                    ws.cell(row=lead["row"], column=dc).value = today
+            else:
+                failed += 1
+
+    if created:
+        wb.save(args.file)
+        print(f"\n✓ {created} drafts created in Outlook, draft dates stamped in Excel")
+    else:
+        print(f"\n✗ No drafts created")
     if failed:
         print(f"✗ {failed} failed")
     print("Open Outlook to review and send drafts.")
