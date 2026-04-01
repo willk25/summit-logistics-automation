@@ -145,6 +145,10 @@ The only manual steps are drafting and actually sending from Outlook:
 
 ---
 
+#8 BACKFILL TO ENSURE YOU HAVE ALL EMAILS ALREADY SENT ACCOUNTED FOR, AND TRACKED RESPONSES
+
+---
+
 ## Troubleshooting
 
 **`CLIENT_ID missing from .env`** — Check that `.env` exists in the scripts folder and has the right variable names (no spaces around `=`).
